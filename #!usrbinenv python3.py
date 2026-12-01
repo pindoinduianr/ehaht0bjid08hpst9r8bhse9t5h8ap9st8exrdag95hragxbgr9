@@ -3348,6 +3348,7 @@ TRADE_PARAMS = {
     "maxloss": ("max_daily_loss", float, 0.0, 1_000_000.0, "Дневной лимит убытка, USDT (0 = выкл.)"),
     "conf": ("min_conf", int, 50, 99, "Мин. уверенность сигнала, %"),
     "partial": ("partial_frac", float, 10.0, 90.0, "Фиксация на цели 1, % позиции"),
+    "tp1frac": ("tp1_frac", float, 25.0, 95.0, "Цель 1, % пути до тейка"),
     "trail": ("trail_pct", float, 20.0, 90.0, "Отставание трейла от экстремума, %"),
     "cooldown": ("cooldown_min", float, 0.0, 1440.0, "Пауза перед повторным входом по монете, мин (0 = выкл.)"),
 }
@@ -3373,6 +3374,7 @@ TRADE_PRESETS = {
     "maxloss": (0, 20, 50, 100, 200),
     "conf": (60, 70, 75, 80, 90),
     "partial": (30, 50, 70, 100),
+    "tp1frac": (40, 50, 60, 75),
     "trail": (30, 45, 55, 70),
     "cooldown": (0, 30, 60, 90, 180),
 }
@@ -3413,6 +3415,8 @@ class TradeConfig:
     trail: bool = True             # после БУ подтягивать стоп за ценой (против шума — с запасом от ATR)
     trail_pct: float = 55.0        # …стоп = экстремум ∓ этот % расстояния до тейка
     cooldown_min: float = 90.0     # не входить повторно по той же монете раньше, чем через N минут после выхода (0 = выкл)
+    tp1_frac: float = 60.0         # доля тейка, на которой закрываем часть позиции (цель 1), %
+    stop_after_be_min: float = 0.75  # после безубытка стоп никогда не ближе N × R от входа (защита от «выноса в ноль»)
 
 
 def quant(x: float, step: float, mode: str = ROUND_DOWN) -> Decimal:
@@ -3498,6 +3502,7 @@ class Plan:
     trend: str = ""
     edge: float = 0.0
     edge_note: str = ""
+    tp1_f: float = 0.0    # цель 1 (доля цены): на ней фиксируем часть позиции и уводим стоп; 0 — считаем как tp1_frac% от тейка
 
 
 def c_rr(c: "TradeConfig") -> float:
@@ -3632,7 +3637,14 @@ def plan_trade(buy: bool, p0: float, k15: Bars, k1h: Bars, k4h: Bars, c: "TradeC
         if c.min_rr * risk > 6 * atr:
             return Plan(False, "цель по ATR слишком далека для заданного R:R", trend=trend)
         tp, tp_note = p0 + c.min_rr * risk, "сопротивлений рядом нет — цель по R:R"
-    return Plan(True, sl_f=risk / ap, tp_f=(tp - p0) / ap, rr=(tp - p0) / risk, sl_note=sl_note, tp_note=tp_note, trend=trend)
+    # --- цель 1: промежуточное сопротивление на пути к тейку (там фиксируем часть и уводим стоп) ---
+    tp1_f = 0.0
+    for lvl, _strength in res:
+        f = (lvl - 0.12 * atr - p0) / ap
+        if 0 < f < (tp - p0) / ap - 0.3 * risk / ap and f >= 0.5 * risk / ap:
+            tp1_f = f
+            break
+    return Plan(True, sl_f=risk / ap, tp_f=(tp - p0) / ap, rr=(tp - p0) / risk, sl_note=sl_note, tp_note=tp_note, trend=trend, tp1_f=tp1_f)
 
 
 class LiquidationFeed:
@@ -3736,6 +3748,7 @@ class BybitTrader:
         self.streak = 0
         self.cooldown: dict[str, float] = {}   # символ -> unix-время до которого повторный вход запрещён
         self.atr_cache: dict[str, tuple[float, float]] = {}  # символ -> (monotonic, ATR по часовым свечам)
+        self.closed: list[dict] = []           # журнал закрытых сделок (для статистики в меню)
         self.liq = LiquidationFeed(lambda: set())
 
     # --- состояние ---
@@ -3757,6 +3770,10 @@ class BybitTrader:
                 self.trades = dict(st.get("trades") or {})
                 self.daily = dict(st.get("daily") or self.daily)
                 self.streak = int(st.get("streak") or 0)
+                self.closed = list(st.get("closed") or [])[-200:]
+                cd = st.get("cooldown") or {}
+                now = time.time()
+                self.cooldown = {k: float(v) for k, v in cd.items() if float(v) > now}
         except Exception:
             logger.exception("Не удалось загрузить настройки автоторговли")
         if self.cfg.env not in BYBIT_BASES:
@@ -3776,7 +3793,8 @@ class BybitTrader:
 
     async def save_state(self) -> None:
         with contextlib.suppress(Exception):
-            await self.storage.kv_set("trade_state", orjson.dumps({"trades": self.trades, "daily": self.daily, "streak": self.streak}).decode())
+            await self.storage.kv_set("trade_state", orjson.dumps({"trades": self.trades, "daily": self.daily, "streak": self.streak,
+                                                                   "cooldown": self.cooldown, "closed": self.closed[-200:]}).decode())
 
     async def close(self) -> None:
         if self._session and not self._session.closed:
@@ -4047,6 +4065,48 @@ class BybitTrader:
             lines.append("⚠️ Баланса не хватит на маржу выбранного объёма.")
         return "\n".join(lines)
 
+    # --- журнал сделок / паузы ---
+    def _add_closed(self, key: str, t: dict, pnl: Optional[float], how: str) -> None:
+        self.closed.append({"sym": key, "buy": t.get("buy"), "pnl": pnl, "how": how, "ts": int(time.time()),
+                            "size": t.get("size", 0.0), "be": bool(t.get("be_done")), "part": bool(t.get("tp1_done"))})
+        if len(self.closed) > 200:
+            del self.closed[:-200]
+
+    def _set_cooldown(self, sym_key: str, minutes: float) -> None:
+        if minutes > 0:
+            self.cooldown[sym_key] = time.time() + minutes * 60
+
+    def stats_text(self) -> str:
+        recs = [x for x in self.closed if x.get("pnl") is not None]
+        if not recs:
+            return ("📊 Журнала закрытых сделок пока нет.\n"
+                    "Здесь появятся: винрейт, средний профит/убыток, «выносы» в безубыток и распределение исходов — "
+                    "по ним видно, какие настройки реально режут стоп-лоссы.")
+        last50 = recs[-50:]
+        wins = [x for x in last50 if x["pnl"] > 0]
+        losses = [x for x in last50 if x["pnl"] < -abs(x.get("size", 1)) * 0.004]
+        bes = [x for x in last50 if abs(x["pnl"]) <= abs(x.get("size", 1)) * 0.004 or x["how"] == "безубыток"]
+        total = sum(x["pnl"] for x in last50)
+        by_how: dict[str, int] = {}
+        for x in last50:
+            by_how[x["how"]] = by_how.get(x["how"], 0) + 1
+        pf = (sum(x["pnl"] for x in wins) / abs(sum(x["pnl"] for x in losses))) if losses and sum(x["pnl"] for x in losses) < 0 else float("inf")
+        out = [
+            f"<b>📊 Статистика ({len(last50)} последних сделок)</b>",
+            f"Суммарно: {total:+.2f} USDT · винрейт {len(wins) / len(last50) * 100:.0f}% · профит-фактор {'∞' if pf == float('inf') else f'{pf:.2f}'}",
+            f"Средний профит: {(sum(x['pnl'] for x in wins) / len(wins)):+.2f}" if wins else "Средний профит: —",
+        ]
+        if losses:
+            out.append(f"Средний убыток: {(sum(x['pnl'] for x in losses) / len(losses)):+.2f}")
+        out.append("Исходы: " + " · ".join(f"{k} {v}" for k, v in sorted(by_how.items(), key=lambda kv: -kv[1])))
+        if bes:
+            out.append(f"ℹ️ В безубыток/в ноль вышло {len(bes)} из {len(last50)} — это НЕ убытки; если их много, увеличьте «Порог БУ» или уменьшите фиксацию на цели 1.")
+        cd = {k: v for k, v in self.cooldown.items() if v > time.time()}
+        if cd:
+            soon = min(cd.values())
+            out.append(f"⏳ На паузе после выхода: {len(cd)} монет (ближайшая освободится через {max(1, int((soon - time.time()) / 60))} мин).")
+        return "\n".join(out)
+
     # --- вход по сигналу ---
     def submit(self, v: Any) -> None:
         if not self.cfg.enabled:
@@ -4123,6 +4183,14 @@ class BybitTrader:
             sl, tp, mode = calc_levels(buy, last, c, v, info["tick"])
         if sl <= 0 or tp <= 0:
             raise TradeError("не удалось рассчитать стоп/тейк")
+        # цель 1: промежуточное сопротивление из плана; если его нет — фиксированная доля пути до тейка
+        d = 1 if buy else -1
+        if plan is not None and 0 < plan.tp1_f < plan.tp_f:
+            tp1_px = float(quant(last * (1 + d * plan.tp1_f), info["tick"], ROUND_HALF_UP))
+        else:
+            tp1_px = float(quant(float(entry0 := last) + d * abs(float(tp) - last) * min(max(c.tp1_frac, 10.0), 95.0) / 100.0, info["tick"], ROUND_HALF_UP))
+        if not (min(last, float(tp)) < tp1_px < max(last, float(tp))):
+            tp1_px = 0.0
         link = f"of{int(time.time())}{random.randint(1000, 9999)}"
         body = {
             "category": "linear", "symbol": sym, "side": "Buy" if buy else "Sell", "orderType": "Market", "qty": dnum(qty),
