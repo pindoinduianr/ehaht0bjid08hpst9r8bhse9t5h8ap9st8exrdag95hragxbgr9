@@ -251,6 +251,11 @@ class Settings:
     contested_minutes: float = 15.0        # противоречие SHORT/LONG: монета «спорная», молчим столько минут
     stop_atr_mult: float = 1.5             # стоп не ближе N × ATR (средний размах свечи): шум не выбивает
     min_stop_pct: float = 0.006            # …и не ближе 0.6% цены
+    # --- защита стопов от «своих же» пробоев и шума (см. _plan_levels) ---
+    stop_structure_guard: bool = True      # не ставить стоп внутрь диапазона сигнальной свечи: за её край + буфер от ATR
+    stop_min_atr: float = 1.2              # минимальный стоп от входа: N × ATR сигнального ТФ (шум не должен выбивать)
+    partial_tp1: bool = True               # фиксировать часть позиции на цели 1 (остаток бежит к цели 2)
+    partial_tp1_frac: float = 0.5          # …доля, фиксируемая на цели 1
     tp1_r: float = 1.0                     # цель 1 = N × риск (после неё стоп в безубыток)
     tp2_r: float = 2.2                     # цель 2 = N × риск
     max_chase_atr: float = 1.2             # не входить вдогонку: подтверждающая свеча ушла от триггера дальше N × ATR
@@ -2232,25 +2237,45 @@ def build_verdicts(sits: list[Situation], engine: Any, s: Settings) -> list[Verd
             reasons.append("Подтверждено: " + " · ".join(conf_parts))
         reasons += notes
 
-        # план сделки от сигнальной свечи
-        price = sg.price
-        rng = max((sg.high - sg.low) if sg.high > sg.low else 0.0, price * 0.001)
-        buf = 0.1 * rng
-        min_r = max(price * s.min_stop_pct, s.stop_atr_mult * _atr(engine, symbol, tf))  # стоп не ближе рыночного «шума»
-        if lead_dir == "bear":
-            ext = max([v for v in (sg.high, sg.level2, sg.level) if v > 0] or [price * 1.004])
-            stop = max(ext + buf, price + min_r)
-            trigger = sg.low if 0 < sg.low <= price else price
-            r = stop - price
-            targets = [price - s.tp1_r * r, price - s.tp2_r * r]
-        else:
-            ext = min([v for v in (sg.low, sg.level) if v > 0] or [price * 0.996])
-            stop = min(ext - buf, price - min_r)
-            trigger = sg.high if sg.high >= price else price
-            r = price - stop
-            targets = [price + s.tp1_r * r, price + s.tp2_r * r]
+        # план сделки от сигнальной свечи (структурная защита стопа — см. _plan_levels)
+        price, trigger, stop, targets = _plan_levels(sg, engine, s, lead_dir, tf)
         out.append(Verdict(symbol, lead_dir, conf, price, reasons[:6], tf, trigger, stop, targets, sg.ts, mine, rank=None))
     return out
+
+
+def _plan_levels(sg: Signal, engine: Any, s: Settings, lead_dir: str, tf: str) -> tuple[float, float, float, list[float]]:
+    """Вход / триггер подтверждения / стоп / цели по сигнальной свече.
+
+    Главная причина лишних стопов в старой версии: стоп считался от минимума/максимума уровня (sg.level),
+    а вход — от цены закрытия. Если закрытие оказалось внутри диапазона свечи, стоп получался МЕЖДУ входом
+    и краем свечи — любой возврат к середине диапазона выбивал его. Здесь стоп всегда ставится за структурой
+    (край сигнальной свечи или зона дисбалансов) плюс буфер от ATR, и никогда не бывает ближе входа на N×ATR.
+    """
+    price = sg.price
+    atr = _atr(engine, sg.symbol, tf)
+    rng = max((sg.high - sg.low) if sg.high > sg.low else 0.0, price * 0.001)
+    noise = max(price * s.min_stop_pct, s.stop_min_atr * atr if atr > 0 else 0.0, s.stop_atr_mult * atr if atr > 0 else 0.0)
+    buf = 0.15 * rng + (0.1 * atr if atr > 0 else 0.0)
+    guard = getattr(s, "stop_structure_guard", True)
+    if lead_dir == "bear":
+        ext = max([v for v in (sg.high, sg.level2, sg.level) if v > 0] or [price * 1.004])
+        stop = max(ext + buf, price + noise)
+        if not guard:  # старый behaviour для тех, кто отключил защиту
+            min_r = max(price * s.min_stop_pct, s.stop_atr_mult * atr) if atr > 0 else price * s.min_stop_pct
+            stop = max(ext + 0.1 * rng, price + min_r)
+        trigger = sg.low if 0 < sg.low <= price else price
+        r = stop - price
+        targets = [price - s.tp1_r * r, price - s.tp2_r * r]
+    else:
+        ext = min([v for v in (sg.low, sg.level) if v > 0] or [price * 0.996])
+        stop = min(ext - buf, price - noise)
+        if not guard:
+            min_r = max(price * s.min_stop_pct, s.stop_atr_mult * atr) if atr > 0 else price * s.min_stop_pct
+            stop = min(ext - 0.1 * rng, price - min_r)
+        trigger = sg.high if sg.high >= price else price
+        r = price - stop
+        targets = [price + s.tp1_r * r, price + s.tp2_r * r]
+    return price, trigger, stop, targets
 
 
 def _pct_from(price: float, level: float) -> str:
@@ -3144,9 +3169,19 @@ class AlertService:
         self.active[v.symbol] = ActiveIdea(v.direction, v.stop, v.targets[0], v.price, now, tuple(sorted({x.stype for x in v.sits})))
 
     def _rebase(self, v: Verdict, c: Candle) -> Verdict:
-        """Подтверждение получено: вход по цене закрытия, стоп прежний (не ближе 0.15%), цели — от нового входа."""
+        """Подтверждение получено: вход по цене закрытия. Стоп пересчитывается с той же структурной защитой,
+        что и в вердикте: за краем подтверждающей свечи + не ближе N×ATR от нового входа (иначе подтверждённый
+        «пробой» входил со стопом в пару тиков, который выбивался первым же ретестом)."""
         entry, bear = c.close, v.direction == "bear"
-        r = max(abs(v.stop - entry), entry * self.s.min_stop_pct, self.s.stop_atr_mult * _atr(self.engine, v.symbol, v.tf))
+        atr = _atr(self.engine, v.symbol, v.tf)
+        noise = max(entry * self.s.min_stop_pct, getattr(self.s, "stop_min_atr", 1.2) * atr if atr > 0 else 0.0,
+                    self.s.stop_atr_mult * atr if atr > 0 else 0.0)
+        # стоп: прежний плановый, но никогда не ближе шума от нового входа; за экстремумом подтверждающей свечи
+        if getattr(self.s, "stop_structure_guard", True):
+            ext = max(v.stop, c.high) if bear else min(v.stop, c.low)
+            r = max(abs(ext - entry), noise)
+        else:
+            r = max(abs(v.stop - entry), entry * self.s.min_stop_pct, self.s.stop_atr_mult * atr if atr > 0 else 0.0)
         stop = entry + r if bear else entry - r
         sign = -1 if bear else 1
         return dataclasses.replace(v, price=entry, stop=stop, targets=[entry + sign * self.s.tp1_r * r, entry + sign * self.s.tp2_r * r],
@@ -3312,11 +3347,18 @@ TRADE_PARAMS = {
     "max": ("max_positions", int, 1, 20, "Макс. открытых позиций"),
     "maxloss": ("max_daily_loss", float, 0.0, 1_000_000.0, "Дневной лимит убытка, USDT (0 = выкл.)"),
     "conf": ("min_conf", int, 50, 99, "Мин. уверенность сигнала, %"),
+    "partial": ("partial_frac", float, 10.0, 90.0, "Фиксация на цели 1, % позиции"),
+    "trail": ("trail_pct", float, 20.0, 90.0, "Отставание трейла от экстремума, %"),
+    "cooldown": ("cooldown_min", float, 0.0, 1440.0, "Пауза перед повторным входом по монете, мин (0 = выкл.)"),
 }
 TRADE_ENUMS = {
     "dir": ("direction", ("both", "long", "short")),
     "levels": ("levels", ("analysis", "fixed")),
     "env": ("env", ("testnet", "live")),
+}
+TRADE_TOGGLES = {
+    "partial": ("partial_tp", "Частичная фиксация на цели 1"),
+    "trailon": ("trail", "Трейлинг после безубытка"),
 }
 TRADE_PRESETS = {
     "size": (10, 25, 50, 100, 250),
@@ -3330,6 +3372,9 @@ TRADE_PRESETS = {
     "max": (1, 2, 3, 5, 10),
     "maxloss": (0, 20, 50, 100, 200),
     "conf": (60, 70, 75, 80, 90),
+    "partial": (30, 50, 70, 100),
+    "trail": (30, 45, 55, 70),
+    "cooldown": (0, 30, 60, 90, 180),
 }
 
 
@@ -3363,6 +3408,11 @@ class TradeConfig:
     max_daily_loss: float = 0.0    # 0 — без лимита
     min_conf: int = 75
     direction: str = "both"        # both | long | short
+    partial_tp: bool = True        # на цели 1 закрывать часть позиции, остаток вести к цели 2 (трейлинг)
+    partial_frac: float = 50.0     # …доля закрытия на цели 1, %
+    trail: bool = True             # после БУ подтягивать стоп за ценой (против шума — с запасом от ATR)
+    trail_pct: float = 55.0        # …стоп = экстремум ∓ этот % расстояния до тейка
+    cooldown_min: float = 90.0     # не входить повторно по той же монете раньше, чем через N минут после выхода (0 = выкл)
 
 
 def quant(x: float, step: float, mode: str = ROUND_DOWN) -> Decimal:
@@ -3684,6 +3734,8 @@ class BybitTrader:
         self._tasks: set[asyncio.Task] = set()
         self._loss_notified = ""
         self.streak = 0
+        self.cooldown: dict[str, float] = {}   # символ -> unix-время до которого повторный вход запрещён
+        self.atr_cache: dict[str, tuple[float, float]] = {}  # символ -> (monotonic, ATR по часовым свечам)
         self.liq = LiquidationFeed(lambda: set())
 
     # --- состояние ---
@@ -3772,6 +3824,11 @@ class BybitTrader:
         if name == "be":
             self.cfg.be = raw.lower() in ("1", "on", "true", "да", "вкл")
             return "Безубыток: " + ("вкл" if self.cfg.be else "выкл")
+        if name in TRADE_TOGGLES:
+            field, title = TRADE_TOGGLES[name]
+            cur = getattr(self.cfg, field)
+            setattr(self.cfg, field, not cur if raw.lower() in ("toggle", "") else raw.lower() in ("1", "on", "true", "да", "вкл"))
+            return f"{title}: " + ("вкл" if getattr(self.cfg, field) else "выкл")
         raise ValueError("Неизвестная настройка")
 
     # --- REST ---
@@ -3928,6 +3985,17 @@ class BybitTrader:
             raise TradeError(f"{sym}: нет цены")
         return p
 
+    async def atr1h(self, sym: str, max_age: float = 900.0) -> float:
+        """ATR по часовым свечам (кэш ~15 мин): «метр шума» для трейла и стопов."""
+        hit = self.atr_cache.get(sym)
+        if hit and time.monotonic() - hit[0] < max_age:
+            return hit[1]
+        a = 0.0
+        with contextlib.suppress(Exception):
+            a = _atr_bars(await self.klines(sym, "60", 30))
+        self.atr_cache[sym] = (time.monotonic(), a)
+        return a
+
     async def positions(self) -> dict[str, dict]:
         data = await self._call("GET", "/v5/position/list", {"category": "linear", "settleCoin": "USDT", "limit": "200"})
         out: dict[str, dict] = {}
@@ -4021,6 +4089,9 @@ class BybitTrader:
             return
         if v.symbol in self.trades:
             return self._skip(f"{v.symbol}: уже в позиции")
+        until = self.cooldown.get(v.symbol, 0.0)
+        if time.time() < until:
+            return self._skip(f"{v.symbol}: пауза после выхода ещё {int((until - time.time()) / 60) + 1} мин (защита от входа в тот же шум)")
         limit = 1 if c.single else c.max_positions
         if len(self.trades) >= limit:
             return self._skip(f"{v.symbol}: лимит позиций ({limit})")
